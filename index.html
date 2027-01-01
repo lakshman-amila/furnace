@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="si">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#14161a">
+<title>Amila - Gem Furnace</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#14161a;color:#f2f3f5;font:15px system-ui,'Noto Sans Sinhala',sans-serif}
+header,main{max-width:520px;margin:auto;padding:12px 16px}
+main{padding-bottom:90px}
+.brand{font-size:28px;font-weight:700;color:#ffb020}
+.mut{color:#a6adb8;font-size:13px}
+.row{display:flex;gap:8px;align-items:center}.row>*{flex:1;min-width:0}
+.card{background:#1f232a;border-radius:14px;padding:14px;margin-bottom:12px}
+.big{font-size:44px;font-weight:700}
+input,select,button{font:inherit;min-height:46px;border-radius:10px;border:1px solid #6b7380;background:#14161a;color:#f2f3f5;padding:0 10px;width:100%}
+button{background:#353b45;border:0;font-weight:600}
+button.pri{background:#ffb020;color:#14161a}
+button.red{color:#ff8a80}
+button:disabled{opacity:.4}
+label{display:block;margin-bottom:8px}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:#14161a;border-top:1px solid #353b45}
+nav button{background:none;border-radius:0;font-size:12px;padding:0;min-height:58px}
+nav button.on{color:#ffb020}
+#modal{position:fixed;inset:0;background:#000c;display:none;align-items:center;justify-content:center;padding:24px}
+#modal .card{width:100%;max-width:360px}
+#hold{touch-action:none;user-select:none;-webkit-user-select:none;border:2px solid #ff8a80;background:none;color:#ff8a80;margin-top:10px}
+svg{width:100%;height:120px}
+#splash{position:fixed;inset:0;z-index:9;background:#14161a;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;transition:opacity .4s}
+#splash img{width:min(80%,360px);animation:drop 1s ease-out both}
+#splash .bar{width:200px;height:6px;border-radius:3px;background:#353b45;overflow:hidden}
+#splash .bar i{display:block;height:100%;background:#ffb020;animation:load 1.8s .8s ease-in-out both}
+@keyframes drop{from{transform:translateY(-100vh)}70%{transform:translateY(24px)}85%{transform:translateY(-10px)}to{transform:none}}
+@keyframes load{from{width:0}to{width:100%}}
+@media (prefers-reduced-motion:reduce){#splash img{animation:none}}
+</style>
+</head>
+<body>
+<div id="splash"><img src="logo.png" alt="Temperature Control System by Lakshman"><div class="bar"><i></i></div></div>
+<script>
+setTimeout(() => { const s = document.getElementById('splash'); s.style.opacity = 0; setTimeout(() => s.remove(), 400); }, 2800);
+</script>
+<header>
+  <div class="row"><div class="brand">Amila</div><div id="online" style="text-align:right;flex:0 0 auto"></div></div>
+  <div class="mut">App by Lakshman</div>
+</header>
+<main id="main">Loading...</main>
+<nav id="nav"></nav>
+<div id="modal"><div class="card" role="alertdialog">
+  <h3 id="mTitle"></h3>
+  <button class="pri" id="mNo">නැහැ, දිගටම යන්න</button>
+  <button id="hold">තත්පර 3ක් ඔබන්න</button>
+</div></div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, onAuthStateChanged, signOut }
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { getDatabase, ref, onValue, set, push, remove, serverTimestamp, query, limitToLast }
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+
+// ====== Firebase console එකෙන් ලැබෙන config එක මෙතනට ======
+const firebaseConfig = {
+  apiKey: "PASTE_API_KEY",
+  authDomain: "PROJECT.firebaseapp.com",
+  databaseURL: "https://PROJECT-default-rtdb.firebaseio.com",
+  projectId: "PROJECT",
+  appId: "PASTE_APP_ID"
+};
+// =========================================================
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const main = $('main');
+
+if (firebaseConfig.apiKey.startsWith('PASTE')) {
+  main.innerHTML = '<div class="card">Firebase config එක index.html එකට දාලා නැහැ.</div>';
+  throw new Error('no config');
+}
+
+const app = initializeApp(firebaseConfig), auth = getAuth(app), db = getDatabase(app);
+const TYPES = { heat: 'රත් කිරීම', hold: 'Hold', cool: 'බස්සීම' };
+const ROLES = { view: 'බලන්න විතරයි', operate: 'Start / Pause / Stop', admin: 'හැමදේම' };
+let me = null, view = 'home', draft = null, offset = 0, unsub = [];
+let D = { status: {}, schedules: {}, alerts: {}, history: {}, log: {}, users: {} };
+
+const isAdmin = () => me?.role === 'admin';
+const canRun = () => me?.role === 'admin' || me?.role === 'operate';
+const online = () => D.status.ts && Date.now() + offset - D.status.ts < 90000;
+const dur = m => `${Math.floor(m / 1440)}d ${Math.floor(m % 1440 / 60)}h ${Math.round(m % 60)}m`;
+const when = t => t ? new Date(t).toLocaleString('en-GB') : '';
+const list = o => Object.entries(o || {});
+
+function watch(path, key, q) {
+  const r = ref(db, path);
+  unsub.push(onValue(q ? query(r, limitToLast(q)) : r, s => {
+    D[key] = s.val() || {};
+    // type කරන අතරතුර screen එක redraw නොකරයි
+    if (['edit', 'users', 'history'].includes(view) && key !== view) return;
+    render();
+  }));
+}
+
+onAuthStateChanged(auth, user => {
+  unsub.forEach(f => f()); unsub = []; me = null; view = 'home';
+  if (!user) return render();
+  unsub.push(onValue(ref(db, 'users/' + user.uid), s => {
+    const v = s.val();
+    if (!v) { alert('මේ account එකට අවසර නැහැ'); return signOut(auth); }
+    const first = !me;
+    me = { ...v, uid: user.uid };
+    if (first) {
+      watch('furnace/status', 'status'); watch('furnace/schedules', 'schedules');
+      watch('furnace/alerts', 'alerts', 30); watch('furnace/history', 'history', 30);
+      watch('furnace/log', 'log', 200);
+      if (isAdmin()) watch('users', 'users');
+      unsub.push(onValue(ref(db, '.info/serverTimeOffset'), o => offset = o.val() || 0));
+    }
+    render();
+  }));
+});
+
+const pwField = id => `<div class="row"><input id="${id}" type="password" aria-label="Password" placeholder="Password">
+  <button data-a="eye" data-id="${id}" style="flex:0 0 80px">බලන්න</button></div>`;
+
+function chart(points) {
+  if (points.length < 2) return '';
+  const t0 = points[0].t, span = points.at(-1).t - t0 || 1;
+  const p = points.map(x => `${(x.t - t0) / span * 320},${115 - x.pv / 1050 * 110}`).join(' ');
+  return `<svg viewBox="0 0 320 120" preserveAspectRatio="none" role="img" aria-label="Temperature graph">
+    <polyline points="${p}" fill="none" stroke="#ffb020" stroke-width="2"/></svg>`;
+}
+
+const pages = {
+  login: () => `<img src="logo.png" alt="Temperature Control System by Lakshman" style="display:block;width:70%;margin:0 auto 16px;border-radius:16px"><label>Email<input id="email" type="email"></label>${pwField('pass')}
+    <button class="pri" data-a="login" style="margin-top:12px">Login</button>`,
+
+  home: () => {
+    const s = D.status, on = online(), active = ['run', 'hold', 'pause'].includes(s.state);
+    return `<div class="row">
+      <div class="card"><div class="mut">PV (දැන්)</div><div class="big" style="color:#ffb020">${on ? Math.round(s.pv) : '--'}°</div></div>
+      <div class="card"><div class="mut">SV (ඉලක්කය)</div><div class="big">${on ? Math.round(s.sv) : '--'}°</div></div></div>
+    <div class="card">${active ? `<b>${esc(s.name)}</b><div>Step ${esc(s.step)}/${esc(s.steps)} · ${esc(s.state.toUpperCase())}</div>
+      <div class="mut">Step එකට ඉතිරි: ${dur((s.remain || 0) / 60)} · Heater ${esc(s.out)}%</div>` : 'Schedule එකක් run වෙන්නේ නැහැ'}</div>
+    <div class="card">${chart(Object.values(D.log)) || '<span class="mut">Graph data තාම නැහැ</span>'}</div>
+    ${active && canRun() ? `<div class="row">
+      <button class="pri" data-a="${s.state === 'pause' ? 'resume' : 'pause'}" ${on ? '' : 'disabled'}>${s.state === 'pause' ? 'Resume' : 'Pause'}</button>
+      <button class="red" data-a="stop" ${on ? '' : 'disabled'}>Stop</button></div>` : ''}`;
+  },
+
+  list: () => list(D.schedules).map(([id, s]) => `<div class="card"><b>${esc(s.name)}</b>
+      <div class="mut">steps ${s.steps?.length || 0}</div><div class="row" style="margin-top:8px">
+      ${canRun() ? `<button class="pri" data-a="start" data-id="${id}" ${online() ? '' : 'disabled'}>Start</button>` : ''}
+      ${isAdmin() ? `<button data-a="edit" data-id="${id}">Edit</button><button class="red" data-a="del" data-id="${id}">මකන්න</button>` : ''}
+      </div></div>`).join('')
+    + (isAdmin() && list(D.schedules).length < 10 ? `<button data-a="new">+ අලුත් schedule (${list(D.schedules).length}/10)</button>` : ''),
+
+  edit: () => `<label>නම<input data-f="name" value="${esc(draft.name)}"></label>
+    ${draft.steps.map((st, i) => `<div class="card"><div class="row">
+      <select data-f="type" data-i="${i}" aria-label="Step වර්ගය">${Object.entries(TYPES).map(([k, v]) =>
+        `<option value="${k}" ${st.type === k ? 'selected' : ''}>${i + 1}. ${v}</option>`).join('')}</select>
+      <button class="red" data-a="rm" data-i="${i}" style="flex:0 0 46px" aria-label="Step එක මකන්න">✕</button></div>
+      <div class="row mut" style="margin-top:8px">
+      ${[['temp', '°C', st.temp], ['d', 'දවස්', Math.floor(st.min / 1440)], ['h', 'පැය', Math.floor(st.min % 1440 / 60)], ['m', 'මිනිත්තු', st.min % 60]]
+        .map(([f, l, v]) => `<div>${l}<input type="number" inputmode="numeric" min="0" data-f="${f}" data-i="${i}" value="${v}"></div>`).join('')}
+      </div></div>`).join('')}
+    ${draft.steps.length < 20 ? `<button data-a="addstep">+ Step (${draft.steps.length}/20)</button>` : ''}
+    <div class="row" style="margin-top:12px"><button data-a="cancel">Cancel</button><button class="pri" data-a="save">Save</button></div>`,
+
+  alerts: () => list(D.alerts).reverse().map(([, a]) => `<div class="card"><b>${esc(a.title)}</b>
+    <div class="mut">${esc(a.info)} · ${when(a.ts)}</div></div>`).join('') || 'Alerts නැහැ',
+
+  history: () => list(D.history).reverse().map(([, h]) => `<details class="card"><summary><b>${esc(h.name)}</b>
+    <div class="mut">${when(h.start)} · ${esc(h.result)}</div></summary>
+    <p>ගතවුණු කාලය: ${dur((h.sec || 0) / 60)}<br>උපරිම: ${esc(h.max)}°C<br>Start කළේ: ${esc(h.by)}</p>
+    ${chart(Object.values(h.points || {}))}</details>`).join('') || 'History නැහැ',
+
+  users: () => `${list(D.users).filter(([, u]) => u.role !== 'device').map(([id, u]) => `<div class="card row">
+      <div>${esc(u.email)}<div class="mut">${esc(ROLES[u.role])}</div></div>
+      ${id !== me.uid ? `<button class="red" data-a="deluser" data-id="${id}" style="flex:0 0 100px">ඉවත් කරන්න</button>` : ''}</div>`).join('')}
+    <div class="card"><label>අලුත් user ගේ email<input id="nEmail" type="email"></label>${pwField('nPass')}
+    <label style="margin-top:8px">බලතල<select id="nRole">${Object.entries(ROLES).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
+    <button class="pri" data-a="adduser">+ User add කරන්න</button></div>`
+};
+
+function render() {
+  const page = !auth.currentUser ? 'login' : !me ? null : view;
+  main.innerHTML = page ? pages[page]() : 'Loading...';
+  if (me && view === 'home') main.insertAdjacentHTML('beforeend', '<p><button data-a="logout">Logout</button></p>');
+  $('online').innerHTML = !me ? '' : online() ? '<span style="color:#7ee2a0">● Machine online</span>' : '<span style="color:#ff8a80">● Machine offline</span>';
+  const tabs = [['home', 'Home'], ['list', 'Schedules'], ['alerts', 'Alerts'], ['history', 'History']];
+  if (isAdmin()) tabs.push(['users', 'Users']);
+  $('nav').innerHTML = !me ? '' : tabs.map(([v, l]) =>
+    `<button data-a="tab" data-id="${v}" class="${view === v ? 'on' : ''}">${l}</button>`).join('');
+}
+setInterval(() => { if (me && view === 'home') render(); }, 15000);
+
+// ---- Stop / Pause: තත්පර 3ක් ඔබාගෙන සිටිය යුතුයි ----
+let pending = null, timer = null;
+function ask(title, action) { pending = action; $('mTitle').textContent = title; $('modal').style.display = 'flex'; }
+const endHold = () => { clearTimeout(timer); $('hold').textContent = 'තත්පර 3ක් ඔබන්න'; };
+const closeModal = () => { endHold(); $('modal').style.display = 'none'; pending = null; };
+$('mNo').onclick = closeModal;
+$('hold').onpointerdown = () => {
+  endHold(); $('hold').textContent = 'ඔබාගෙන ඉන්න...';
+  timer = setTimeout(() => { const f = pending; closeModal(); f?.(); }, 3000);
+};
+['pointerup', 'pointerleave', 'pointercancel'].forEach(e => $('hold').addEventListener(e, endHold));
+$('hold').oncontextmenu = e => e.preventDefault();
+
+function send(type, scheduleId = null) {
+  if (!online()) return alert('Machine offline. Command එක යැව්වේ නැහැ.');
+  return set(ref(db, 'furnace/command'), { type, scheduleId, by: me.email, ts: serverTimestamp() })
+    .catch(e => alert(e.message));
+}
+
+const actions = {
+  eye: b => { const i = $(b.dataset.id), show = i.type === 'password'; i.type = show ? 'text' : 'password'; b.textContent = show ? 'හංගන්න' : 'බලන්න'; },
+  login: () => signInWithEmailAndPassword(auth, $('email').value.trim(), $('pass').value).catch(() => alert('Email හෝ password වැරදියි')),
+  logout: () => signOut(auth),
+  tab: b => { view = b.dataset.id; render(); },
+  pause: () => ask('Pause කරන්නද?', () => send('pause')),
+  resume: () => send('resume'),
+  stop: () => ask('Machine එක නවත්තන්නද?', () => send('stop')),
+  start: b => {
+    const s = D.schedules[b.dataset.id];
+    if (!s.steps?.length) return alert('Steps නැහැ');
+    ask(`"${s.name}" start කරන්නද?`, () => { send('start', b.dataset.id); view = 'home'; render(); });
+  },
+  new: () => { draft = { id: push(ref(db, 'furnace/schedules')).key, name: 'Schedule', steps: [{ type: 'heat', temp: 200, min: 60 }] }; view = 'edit'; render(); },
+  edit: b => { const s = D.schedules[b.dataset.id]; draft = { id: b.dataset.id, name: s.name, steps: structuredClone(s.steps || []) }; view = 'edit'; render(); },
+  del: b => ask('Schedule එක මකන්නද?', () => remove(ref(db, 'furnace/schedules/' + b.dataset.id))),
+  addstep: () => { draft.steps.push({ type: 'heat', temp: draft.steps.at(-1)?.temp || 0, min: 60 }); render(); },
+  rm: b => { draft.steps.splice(+b.dataset.i, 1); render(); },
+  cancel: () => { view = 'list'; render(); },
+  save: () => {
+    if (!draft.name.trim() || !draft.steps.length) return alert('නම සහ step එකක්වත් ඕනි');
+    if (draft.steps.some(s => !(s.temp >= 0 && s.temp <= 1050) || !(s.min >= 1))) return alert('Temperature 0-1050, කාලය අවම 1 මිනිත්තුවක්');
+    set(ref(db, 'furnace/schedules/' + draft.id), { name: draft.name.trim(), steps: draft.steps })
+      .then(() => { view = 'list'; render(); }).catch(e => alert(e.message));
+  },
+  adduser: async () => {
+    const email = $('nEmail').value.trim(), role = $('nRole').value;
+    // වෙනම app instance එකක්: admin logout නොවී account හදන්න
+    const second = getAuth(window.adder ||= initializeApp(firebaseConfig, 'adder'));
+    try {
+      const c = await createUserWithEmailAndPassword(second, email, $('nPass').value);
+      await set(ref(db, 'users/' + c.user.uid), { email, role });
+      await signOut(second);
+      alert('User add වුණා'); render();
+    } catch (e) { alert(e.message); }
+  },
+  deluser: b => ask('User ඉවත් කරන්නද?', () => remove(ref(db, 'users/' + b.dataset.id)))
+};
+
+document.body.addEventListener('click', e => {
+  const b = e.target.closest('[data-a]');
+  if (b) actions[b.dataset.a](b);
+});
+main.addEventListener('input', e => {
+  const { f, i } = e.target.dataset;
+  if (!f || !draft) return;
+  if (f === 'name') draft.name = e.target.value;
+  else if (f === 'type') draft.steps[i].type = e.target.value;
+  else if (f === 'temp') draft.steps[i].temp = Number(e.target.value);
+  else {
+    const m = draft.steps[i].min;
+    const v = { d: Math.floor(m / 1440), h: Math.floor(m % 1440 / 60), m: m % 60 };
+    v[f] = Math.max(0, Math.floor(Number(e.target.value) || 0));
+    draft.steps[i].min = v.d * 1440 + v.h * 60 + v.m;
+  }
+});
+render();
+</script>
+</body>
+</html>
