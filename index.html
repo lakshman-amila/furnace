@@ -221,7 +221,7 @@ function send(type, scheduleId = null) {
 
 const actions = {
   eye: b => { const i = $(b.dataset.id), show = i.type === 'password'; i.type = show ? 'text' : 'password'; b.textContent = show ? 'හංගන්න' : 'බලන්න'; },
-  login: () => signInWithEmailAndPassword(auth, $('email').value.trim(), $('pass').value).catch(() => alert('Email හෝ password වැරදියි')),
+    login: () => signInWithEmailAndPassword(auth, $('email').value.trim(), $('pass').value).catch(e => alert('Login බැරි වුණා: ' + e.code)),
   logout: () => signOut(auth),
   tab: b => { view = b.dataset.id; render(); },
   pause: () => ask('Pause කරන්නද?', () => send('pause')),
